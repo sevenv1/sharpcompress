@@ -1,10 +1,12 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpCompress.Common;
 using SharpCompress.Compressors.ZStandard.Unsafe;
+using SharpCompress.IO;
 
 namespace SharpCompress.Compressors.ZStandard;
 
@@ -71,13 +73,15 @@ public partial class DecompressionStream
             int bytesRead;
             if (
                 (
-                    bytesRead = await innerStream
+                    bytesRead = StopsAfterLastFrame
+                        ? await ReadFrameInputAsync(cancellationToken).ConfigureAwait(false)
+                        : await innerStream
 #if !LEGACY_DOTNET || NETSTANDARD2_1
-                        .ReadAsync(inputBuffer.AsMemory(0, inputBufferSize), cancellationToken)
+                            .ReadAsync(inputBuffer.AsMemory(0, inputBufferSize), cancellationToken)
 #else
-                        .ReadAsync(inputBuffer, 0, inputBufferSize, cancellationToken)
+                            .ReadAsync(inputBuffer, 0, inputBufferSize, cancellationToken)
 #endif
-                        .ConfigureAwait(false)
+                            .ConfigureAwait(false)
                 ) == 0
             )
             {
@@ -92,5 +96,51 @@ public partial class DecompressionStream
             input.size = (nuint)bytesRead;
             input.pos = 0;
         }
+    }
+
+    // Never reads past a frame: ZSTD_decompressStream returns how much input the frame still needs.
+    [Zomp.SyncMethodGenerator.CreateSyncVersion]
+    private async ValueTask<int> ReadFrameInputAsync(CancellationToken cancellationToken)
+    {
+        if (lastDecompressResult != 0)
+        {
+            return await innerStream
+                .ReadAsync(
+                    inputBuffer,
+                    0,
+                    (int)Math.Min(lastDecompressResult, (ulong)inputBufferSize),
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
+
+        // The shortest frame is an empty skippable one.
+        const int minFrameLength = 8;
+        var length = 0;
+        int read;
+        do
+        {
+            read = await innerStream
+                .ReadAsync(inputBuffer, length, minFrameLength - length, cancellationToken)
+                .ConfigureAwait(false);
+            length += read;
+        } while (read > 0 && length < minFrameLength);
+
+        var magic =
+            length >= sizeof(uint) ? BinaryPrimitives.ReadUInt32LittleEndian(inputBuffer) : 0;
+        if (
+            frameFound
+            && magic != ZstandardConstants.MAGIC
+            && (magic & 0xFFFFFFF0) != ZstandardConstants.SkippableMagic
+        )
+        {
+            if (innerStream is IStreamStack stack)
+            {
+                stack.RewindBytes(length);
+            }
+            return 0;
+        }
+        frameFound = true;
+        return length;
     }
 }
